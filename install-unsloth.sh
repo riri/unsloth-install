@@ -93,7 +93,7 @@ MODELS_DIR=$(realpath -m -- "$MODELS_DIR")
 for toggle in "$CONFIRM" "$START_SERVER" "$INSTALL_SYSTEM_PACKAGES"; do
   [[ $toggle == 0 || $toggle == 1 ]] || die 'Boolean variables must be 0 or 1.'
 done
-for command in runuser useradd getent realpath install; do
+for command in runuser useradd getent realpath install openssl; do
   command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 
@@ -106,7 +106,6 @@ if [[ $INSTALL_SYSTEM_PACKAGES == 1 ]]; then
   progress 'System dependencies installed'
 fi
 
-command -v openssl >/dev/null || die 'openssl is required.'
 [[ -n $UV_BIN ]] || UV_BIN=$(command -v uv) || die 'Install uv first, or set UV_BIN to its absolute path.'
 [[ $UV_BIN == /* && -x $UV_BIN ]] || die 'UV_BIN must be an absolute executable path accessible to the service user.'
 
