@@ -15,7 +15,7 @@ fi
 die() {
   if [ $# -gt 0 ]; then
     [[ -t 2 ]] || { RED=''; RESET=''; }
-    echo "%{RED}[ERROR] $@${RESET}" >&2
+    printf '%s[ERROR] %s%s\n' "$RED" "$*" "$RESET" >&2
   fi
   exit 1
 }
@@ -28,28 +28,26 @@ progress() {
 trap 'die "Command failed at line $LINENO; installation may be partially complete."' ERR
 
 : "${UNSLOTH_DIR:=/opt/unsloth}"
-: "${MODELS_DIR:=/opt/unsloth-models}"
+: "${MODELS_DIR:=/opt/ai-models/hf}"
+: "${MODELS_GROUP:=ai-models}"
 : "${UNSLOTH_USER:=unsloth}"
 : "${UNSLOTH_SHELL:=/bin/bash}"
 : "${PYTHON_VERSION:=3.12}"
-: "${UNSLOTH_PACKAGE:=unsloth}"
-: "${TORCH_BACKEND:=auto}"
-: "${SERVER_MODULE:=unsloth.studio.server}"
+: "${UNSLOTH_INSTALLER_URL:=https://unsloth.ai/install.sh}"
+: "${UNSLOTH_INSTALLER_FILE:=}"
 : "${BIND_ADDRESS:=127.0.0.1}"
 : "${PORT:=8000}"
 : "${WORKSPACE_RELATIVE:=.local/share/unsloth}"
 : "${SYSTEM_PACKAGES:=python python-pip curl wget git base-devel libglvnd mesa libreoffice-fresh ffmpeg ghostscript openssl uv}"
 : "${INSTALL_SYSTEM_PACKAGES:=1}"
 : "${CONFIRM:=1}"
-: "${START_SERVER:=0}"
 : "${UV_BIN:=}"
 
 usage() {
     cat <<'EOF'
-Usage: sudo [VARIABLE=value ...] bash $(basename "$0") [--yes] [--start] [--help]
+Usage: sudo [VARIABLE=value ...] bash $(basename "$0") [--yes] [--help]
 
   --yes    Skip critical-step confirmation (also CONFIRM=0).
-  --start  Start the server after installation (also START_SERVER=1).
 
 Defaults and all configuration variables are documented in README.md.
 EOF
@@ -58,7 +56,6 @@ EOF
 for argument in "$@"; do
   case "$argument" in
   --yes) CONFIRM=0 ;;
-  --start) START_SERVER=1 ;;
   --help|-h) usage; exit 0 ;;
   *) die "Unknown argument: $argument" ;;
   esac
@@ -75,6 +72,7 @@ confirm() {
 
 [[ $EUID == 0 ]] || die 'Run this script as root.'
 [[ $UNSLOTH_USER =~ ^[a-z_][a-z0-9_-]*\$?$ && $UNSLOTH_USER != root ]] || die 'Invalid service username.'
+[[ $MODELS_GROUP =~ ^[a-z_][a-z0-9_-]*\$?$ && $MODELS_GROUP != root ]] || die 'Invalid shared models group.'
 
 for directory in "$UNSLOTH_DIR" "$MODELS_DIR"; do
   [[ $directory == /* && $directory != / && $directory != *$'\n'* ]] || die 'Installation paths must be absolute, non-root paths without newlines.'
@@ -90,10 +88,10 @@ MODELS_DIR=$(realpath -m -- "$MODELS_DIR")
 
 [[ $PORT =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT > 0 && 10#$PORT < 65536 )) || die 'Invalid port.'
 
-for toggle in "$CONFIRM" "$START_SERVER" "$INSTALL_SYSTEM_PACKAGES"; do
+for toggle in "$CONFIRM" "$INSTALL_SYSTEM_PACKAGES"; do
   [[ $toggle == 0 || $toggle == 1 ]] || die 'Boolean variables must be 0 or 1.'
 done
-for command in runuser useradd getent realpath install openssl; do
+for command in runuser useradd usermod groupadd getent realpath install openssl curl dash; do
   command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 
@@ -117,10 +115,16 @@ else
   useradd -r -U -m -d "$UNSLOTH_DIR" -s "$UNSLOTH_SHELL" "$UNSLOTH_USER"
 fi
 UNSLOTH_GROUP=$(id -gn "$UNSLOTH_USER")
+if ! getent group "$MODELS_GROUP" >/dev/null; then
+  groupadd -r "$MODELS_GROUP"
+fi
+usermod -aG "$MODELS_GROUP" "$UNSLOTH_USER"
 install -d -o "$UNSLOTH_USER" -g "$UNSLOTH_GROUP" -m 755 "$UNSLOTH_DIR"
-install -d -o "$UNSLOTH_USER" -g "$UNSLOTH_GROUP" -m 700 "$UNSLOTH_DIR/logs" "$UNSLOTH_DIR/studio"
+install -d -o "$UNSLOTH_USER" -g "$UNSLOTH_GROUP" -m 700 "$UNSLOTH_DIR/logs"
+install -d -o "$UNSLOTH_USER" -g "$UNSLOTH_GROUP" -m 755 "$UNSLOTH_DIR/studio"
 # Group-writable, setgid shared cache; ordinary users can read public models.
-install -d -o root -g "$UNSLOTH_GROUP" -m 2775 "$MODELS_DIR"
+mkdir -p -- "$(dirname "$MODELS_DIR")"
+install -d -o root -g "$MODELS_GROUP" -m 2775 "$MODELS_DIR"
 
 as_service() {
   runuser -u "$UNSLOTH_USER" -- env HOME="$UNSLOTH_DIR" "$@"
@@ -129,16 +133,61 @@ as_service() {
 as_service "$UV_BIN" --version
 progress 'Service account and directories ready'
 
-confirm "Install/update $UNSLOTH_PACKAGE in $UNSLOTH_DIR/venv and replace generated helper scripts?"
-if [[ ! -e $UNSLOTH_DIR/venv ]]; then
-  as_service "$UV_BIN" venv --python "$PYTHON_VERSION" "$UNSLOTH_DIR/venv"
-fi
-[[ -x $UNSLOTH_DIR/venv/bin/python ]] || die 'Existing venv is not a usable Python environment.'
-as_service "$UV_BIN" pip install --python "$UNSLOTH_DIR/venv/bin/python" --torch-backend="$TORCH_BACKEND" "$UNSLOTH_PACKAGE"
-as_service "$UNSLOTH_DIR/venv/bin/python" -c 'import unsloth; print("Unsloth import verified")'
-progress 'Virtual environment installed and import verified'
+for group in render video; do
+  if getent group "$group" >/dev/null; then
+    usermod -aG "$group" "$UNSLOTH_USER"
+  fi
+done
 
-PASS_FILE="$UNSLOTH_DIR/.pass"
+confirm "Run the official Unsloth installer as $UNSLOTH_USER in $UNSLOTH_DIR/studio and replace generated helper scripts?"
+# Download as the service account into a private temporary directory. A supplied
+# local copy allows administrators to review/pin upstream code before execution.
+installer_tmp=$(as_service mktemp -d "$UNSLOTH_DIR/.installer.XXXXXXXX")
+trap 'as_service rm -f -- "$installer_tmp/install.sh"; as_service rmdir -- "$installer_tmp"' EXIT
+if [[ -n $UNSLOTH_INSTALLER_FILE ]]; then
+  [[ -f $UNSLOTH_INSTALLER_FILE && -r $UNSLOTH_INSTALLER_FILE ]] || die 'Installer file must be a readable regular file.'
+  install -o "$UNSLOTH_USER" -g "$UNSLOTH_GROUP" -m 600 -- "$UNSLOTH_INSTALLER_FILE" "$installer_tmp/install.sh"
+else
+  [[ $UNSLOTH_INSTALLER_URL == https://* ]] || die 'Installer URL must use HTTPS.'
+  as_service curl --fail --show-error --location --proto '=https' --proto-redir '=https' \
+    "$UNSLOTH_INSTALLER_URL" -o "$installer_tmp/install.sh"
+fi
+as_service env PATH="$(dirname -- "$UV_BIN"):$PATH" UNSLOTH_STUDIO_HOME="$UNSLOTH_DIR/studio" \
+  UNSLOTH_PYTHON="$PYTHON_VERSION" HF_HOME="$UNSLOTH_DIR/studio/huggingface" \
+  HF_HUB_CACHE="$MODELS_DIR" UNSLOTH_SKIP_AUTOSTART=1 \
+  UNSLOTH_INSTALL_SYSTEMD=0 UNSLOTH_INSTALL_LAUNCHD=0 UV_NO_MODIFY_PATH=1 \
+  sh "$installer_tmp/install.sh" --skip-autostart --python "$PYTHON_VERSION" </dev/null
+VENV_DIR="$UNSLOTH_DIR/studio/unsloth_studio"
+[[ -x $VENV_DIR/bin/unsloth ]] || die 'Official installer did not create the expected Studio CLI.'
+as_service env UNSLOTH_STUDIO_HOME="$UNSLOTH_DIR/studio" "$VENV_DIR/bin/unsloth" studio verify-install
+progress 'Official Studio installation verified (GPU readiness is separate)'
+
+# Upstream and uv may create private directories despite our umask. Share only
+# runtime trees, never the entire service home (credentials and logs live there).
+# Do not follow symlinks: external targets need administrator review.
+share_runtime() {
+  local tree=$1 parent
+  [[ -e $tree ]] || return 0
+  [[ ! -L $tree ]] || die "Refusing symlink runtime directory: $tree"
+  find "$tree" -type d -exec chgrp "$UNSLOTH_GROUP" -- {} + -exec chmod g+rx -- {} +
+  find "$tree" -type f -exec chgrp "$UNSLOTH_GROUP" -- {} + -exec chmod g+rX -- {} +
+  parent=$(dirname -- "$tree")
+  while [[ $parent == "$UNSLOTH_DIR" || $parent == "$UNSLOTH_DIR/"* ]]; do
+    [[ ! -L $parent ]] || die "Refusing symlink runtime parent: $parent"
+    chgrp "$UNSLOTH_GROUP" -- "$parent"
+    chmod g+rx -- "$parent"
+    parent=$(dirname -- "$parent")
+  done
+}
+
+for runtime in "$VENV_DIR" "$UNSLOTH_DIR/studio/python" \
+  "$UNSLOTH_DIR/studio/uv" "$UNSLOTH_DIR/studio/cache/uv" \
+  "$UNSLOTH_DIR/.local/share/uv/python" "$UNSLOTH_DIR/.cache/uv"; do
+  share_runtime "$runtime"
+done
+progress "Shared runtime readable/executable by group $UNSLOTH_GROUP"
+
+PASS_FILE="$UNSLOTH_DIR/.unsloth-pass"
 [[ ! -L $PASS_FILE ]] || die 'Refusing a symlink password file.'
 if [[ ! -e $PASS_FILE ]]; then
   (umask 077; openssl rand -base64 32 > "$PASS_FILE")
@@ -147,53 +196,128 @@ fi
 chown "$UNSLOTH_USER:$UNSLOTH_GROUP" "$PASS_FILE"
 chmod 600 "$PASS_FILE"
 
-# printf %q safely embeds configurable values in generated Bash scripts.
-for helper in start-server.sh env.sh; do
-  [[ ! -e $UNSLOTH_DIR/$helper && ! -L $UNSLOTH_DIR/$helper ]] || confirm "Replace existing $UNSLOTH_DIR/$helper?"
-  [[ ! -L $UNSLOTH_DIR/$helper ]] || die "Refusing symlink helper: $helper"
+# Check every generated file before redirecting into it.
+prepare_output() {
+  local output=$1
+  [[ ! -L $output ]] || die "Refusing symlink output: $output"
+  [[ ! -e $output || -f $output ]] || die "Output is not a regular file: $output"
+  [[ ! -e $output ]] || confirm "Replace existing $output?"
+}
+
+for helper in start-server.sh unsloth-studio-dinit; do
+  prepare_output "$UNSLOTH_DIR/$helper"
 done
 
 {
-  printf '#!/usr/bin/env bash\nset -Eeuo pipefail\numask 077\n'
-  printf 'UNSLOTH_DIR=%q\nMODELS_DIR=%q\nSERVICE_USER=%q\nSERVER_MODULE=%q\nBIND_ADDRESS=%q\nPORT=%q\n' \
-    "$UNSLOTH_DIR" "$MODELS_DIR" "$UNSLOTH_USER" "$SERVER_MODULE" "$BIND_ADDRESS" "$PORT"
   cat <<'EOF'
-if [[ $(id -un) != "$SERVICE_USER" ]]; then
-    printf 'Run as the service account: sudo -u %s -- %s/start-server.sh\n' "$SERVICE_USER" "$UNSLOTH_DIR" >&2
+#!/usr/bin/env dash
+set -eu
+service_name='unsloth-studio'
+started() { dinitctl is-started "$service_name" >/dev/null; }
+start() { if ! started; then dinitctl start "$service_name"; fi; }
+stop() { if started; then dinitctl stop "$service_name"; fi; }
+
+case "${1:-}" in
+stop) stop ;;
+start) start ;;
+restart) stop; start ;;
+*) printf 'Usage: %s {start|stop|restart}\n' "$0" >&2; exit 1 ;;
+esac
+EOF
+} > "$UNSLOTH_DIR/unsloth-studio-dinit"
+
+{
+  cat <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+EOF
+  # printf %q safely embeds configurable values in generated Bash scripts.
+  printf 'export UNSLOTH_DIR=%q\nexport UNSLOTH_SERVICE_USER=%q\n' "$UNSLOTH_DIR" "$UNSLOTH_USER"
+  printf 'DEFAULT_BIND_ADDRESS=%q\nDEFAULT_PORT=%q\n' "$BIND_ADDRESS" "$PORT"
+  printf 'export HF_HUB_CACHE=%q\n' "$MODELS_DIR"
+  cat <<'EOF'
+: "${BIND_ADDRESS:=$DEFAULT_BIND_ADDRESS}"
+: "${PORT:=$DEFAULT_PORT}"
+export UNSLOTH_STUDIO_HOME="$UNSLOTH_DIR/studio"
+export HF_HOME="$UNSLOTH_STUDIO_HOME/huggingface"
+
+if [[ $(id -un) != "$UNSLOTH_SERVICE_USER" ]]; then
+    printf 'Run as the service account: sudo -u %s -- %s/start-server.sh\n' "$UNSLOTH_SERVICE_USER" "$UNSLOTH_DIR" >&2
     exit 1
 fi
-export HF_HOME="$UNSLOTH_DIR/studio/huggingface"
-export HF_HUB_CACHE="$MODELS_DIR"
+
+# A service-owned token file is optional; otherwise preserve an inherited token.
+if [[ -r $UNSLOTH_DIR/.hf_token ]]; then
+  export HF_TOKEN="$(< "$UNSLOTH_DIR/.hf_token")"
+fi
+if [[ ! -r $UNSLOTH_STUDIO_HOME/auth/auth.db ]]; then
+  export UNSLOTH_STUDIO_PASSWORD="$(< "$UNSLOTH_DIR/.unsloth-pass")"
+fi
+
+source "$UNSLOTH_STUDIO_HOME/unsloth_studio/bin/activate"
 cd "$UNSLOTH_DIR"
-password=$(< "$UNSLOTH_DIR/.pass")
-exec "$UNSLOTH_DIR/venv/bin/python" -m "$SERVER_MODULE" --secure -H "$BIND_ADDRESS:$PORT" --password "$password"
+exec "$UNSLOTH_DIR/studio/unsloth_studio/bin/unsloth" studio \
+  -H "$BIND_ADDRESS" \
+  -p "$PORT" \
+  --no-cloudflare \
+  "$@"
 EOF
 } > "$UNSLOTH_DIR/start-server.sh"
 
-{
-  printf '# Source this file from Bash; no shell startup files are modified.\n'
-  printf 'export UNSLOTH_DIR=%q\nexport HF_HUB_CACHE=%q\n' "$UNSLOTH_DIR" "$MODELS_DIR"
-  printf 'export UNSLOTH_WORKSPACE="${UNSLOTH_WORKSPACE:-$HOME/"%q"}"\n' "$WORKSPACE_RELATIVE"
-  cat <<'EOF'
-export HF_HOME="$UNSLOTH_WORKSPACE/huggingface"
-mkdir -p -- "$UNSLOTH_WORKSPACE" "$HF_HOME" || return 1
-source "$UNSLOTH_DIR/venv/bin/activate"
-unsloth-studio() { "$UNSLOTH_DIR/start-server.sh" "$@"; }
-EOF
-} > "$UNSLOTH_DIR/env.sh"
-
-chown root:root "$UNSLOTH_DIR/start-server.sh" "$UNSLOTH_DIR/env.sh"
-chmod 755 "$UNSLOTH_DIR/start-server.sh"
-chmod 644 "$UNSLOTH_DIR/env.sh"
+chown root:root "$UNSLOTH_DIR/start-server.sh" "$UNSLOTH_DIR/unsloth-studio-dinit"
+chmod 755 "$UNSLOTH_DIR/start-server.sh" "$UNSLOTH_DIR/unsloth-studio-dinit"
+bash -n "$UNSLOTH_DIR/start-server.sh"
+dash -n "$UNSLOTH_DIR/unsloth-studio-dinit"
 progress 'Password and local helpers ready (existing password preserved)'
 
-if [[ $START_SERVER == 1 ]]; then
-  confirm "Start Studio at $BIND_ADDRESS:$PORT using the guide's server command?"
-  as_service "$UNSLOTH_DIR/venv/bin/python" -c 'import importlib, sys; importlib.import_module(sys.argv[1])' "$SERVER_MODULE"
-  as_service bash -c 'nohup "$1/start-server.sh" > "$1/logs/server.log" 2>&1 < /dev/null & echo $! > "$1/studio/server.pid"' bash "$UNSLOTH_DIR"
-  progress "Server launch requested; check $UNSLOTH_DIR/logs/server.log (not a health check)"
+# create the dinit service
+if ! [ -d /etc/dinit.d ]; then
+  echo "dinit configuration not at the usual place /etc/dinit.d, is it a dinit system at least?" >&2
+else
+  prepare_output /etc/dinit.d/unsloth-studio
+  [[ ! -L /var/log/dinit ]] || die 'Refusing symlink log directory: /var/log/dinit'
+  install -d -o root -g root -m 755 /var/log/dinit
+  [[ ! -L /var/log/dinit/unsloth-studio ]] || die 'Refusing symlink dinit log file.'
+  # Dinit command arguments use double quotes, not Bash's printf %q syntax.
+  dinit_launcher=${UNSLOTH_DIR//\\/\\\\}
+  dinit_launcher=${dinit_launcher//\"/\\\"}
+  cat > /etc/dinit.d/unsloth-studio <<EOF
+type       = process
+run-as     = $UNSLOTH_USER
+command    = /bin/bash "$dinit_launcher/start-server.sh"
+logfile    = /var/log/dinit/unsloth-studio
+depends-on = network.target
+EOF
+  chown root:root /etc/dinit.d/unsloth-studio
+  chmod 644 /etc/dinit.d/unsloth-studio
 fi
+
+# create the Desktop app helper if available
+if DESKTOP_APP=$(command -v Unsloth-Desktop-Linux.AppImage); then
+  DA_DIR=$(dirname "$DESKTOP_APP")
+  prepare_output "$DA_DIR/unsloth-desktop"
+  echo "create unsloth-desktop help in $DA_DIR"
+  {
+    cat <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+EOF
+    printf 'UNSLOTH_APPIMAGE=%q\nexport HF_HUB_CACHE=%q\nWORKSPACE_RELATIVE=%q\n' \
+      "$DESKTOP_APP" "$MODELS_DIR" "$WORKSPACE_RELATIVE"
+    cat <<'EOF'
+export UNSLOTH_WORKSPACE="${UNSLOTH_WORKSPACE:-$HOME/$WORKSPACE_RELATIVE}"
+export HF_HOME="$UNSLOTH_WORKSPACE/huggingface"
+mkdir -p -- "$UNSLOTH_WORKSPACE" "$HF_HOME" || exit 1
+exec "$UNSLOTH_APPIMAGE" "$@"
+EOF
+  } > "$DA_DIR/unsloth-desktop"
+  chown root:root "$DA_DIR/unsloth-desktop"
+  chmod 755 "$DA_DIR/unsloth-desktop"
+  bash -n "$DA_DIR/unsloth-desktop"
+fi
+
 progress 'Installation finished'
-printf 'Source helpers: source %q/env.sh\nStart server: sudo -u %q -- %q/start-server.sh\nPassword: %s (mode 600; not printed)\nURL: http://%s:%s\n' \
-  "$UNSLOTH_DIR" "$UNSLOTH_USER" "$UNSLOTH_DIR" "$PASS_FILE" "$BIND_ADDRESS" "$PORT"
 
